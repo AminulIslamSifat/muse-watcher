@@ -5,3 +5,5 @@ uploader.session
 __pycache__/
 .editor_tools_backups/
 *.pyc
+upload_state.txt
+upload_videos.py
