@@ -355,9 +355,12 @@ async function submit(el) {
 /* ----------------------------------------------------------------- formatting */
 
 function formatReply(tagText, res) {
-  // Fenced, because muse.ai renders markdown: a bare <command_result> would be
-  // parsed as an unknown HTML tag and vanish instead of showing as text.
-  const first = tagText.trim().split("\n")[0].slice(0, 90);
+  // tagText is a string for one tag, or an array of tag strings for a
+  // multi-tag message. The label stays short: one tag shows its first line,
+  // several show the count plus the first tag's first line.
+  const tags = Array.isArray(tagText) ? tagText : [tagText];
+  const first = tags[0].trim().split("\n")[0].slice(0, 90);
+  const label = tags.length > 1 ? `${tags.length} tags: ${first}` : first;
 
   if (!res?.ok) {
     // /tag reports failures inside `output`, and only sets `error` for transport
@@ -367,7 +370,7 @@ function formatReply(tagText, res) {
     return [
       "```text",
       "<tool_result>",
-      `tag: ${first}`,
+      `tag: ${label}`,
       `status: failed`,
       detail,
       "</tool_result>",
@@ -387,25 +390,36 @@ function formatReply(tagText, res) {
 /* ---------------------------------------------------------------- tag extraction */
 
 /**
- * Pull the first supported tag out of a message, including its body and
- * closing tag. Self-closing tags end at `>`. Returns null when there is none.
+ * Pull every supported tag out of a message, in order, including each body
+ * and closing tag. Self-closing tags end at `>`. Returns [] when there is
+ * none. Tags inside a code span / fence (codeRanges) are being shown, not
+ * run, so they are skipped — same rule as before, just for all tags now.
  */
-function extractTagBlock(text, codeRanges = []) {
+function extractTagBlocks(text, codeRanges = []) {
   const names =
     "view_file|list_dir|create_file|edit_file|insert_file|execute_command|execute_bg|check_job|kill_job";
   const inCode = (pos) => codeRanges.some(([s, e]) => pos >= s && pos < e);
+  const found = []; // [position, tagText], sorted by position at the end
 
   const paired = new RegExp(`<(${names})\\b[^>]*>[\\s\\S]*?</\\1\\s*>`, "gi");
   let m;
   while ((m = paired.exec(text)) !== null) {
-    if (!inCode(m.index)) return m[0];
+    if (!inCode(m.index)) found.push([m.index, m[0]]);
   }
-
+  // Self-closing tags that were not already covered by a paired match.
   const selfClosing = new RegExp(`<(?:${names})\\b[^>]*/>`, "gi");
   while ((m = selfClosing.exec(text)) !== null) {
-    if (!inCode(m.index)) return m[0];
+    if (inCode(m.index)) continue;
+    if (found.some(([, f]) => f.includes(m[0]))) continue;
+    found.push([m.index, m[0]]);
   }
-  return null;
+  found.sort((a, b) => a[0] - b[0]);
+  return found.map(([, tag]) => tag);
+}
+
+// Back-compat name: the old single-tag callers used this.
+function extractTagBlock(text, codeRanges = []) {
+  return extractTagBlocks(text, codeRanges)[0] ?? null;
 }
 
 const TAG_NAMES = new Set([
@@ -428,7 +442,7 @@ function fenceLanguage(pre) {
 }
 
 /**
- * Pull a tag out of a fenced code block.
+ * Pull every tag out of fenced code blocks, in document order.
  *
  * This is the byte-exact path. Verified live on muse.ai: a bare tag loses every
  * leading space, because the markdown step parses it as HTML and swallows the
@@ -439,8 +453,10 @@ function fenceLanguage(pre) {
  * A fence counts as a request when it is tagged `watcher` OR its first non-empty
  * line is the sentinel. Anything else — plain fences, ```xml, ```text — is a
  * quoted example and stays inert, which is what keeps documentation safe.
+ * Returns [] when no watcher fence holds a tag.
  */
 function extractTagFenced(root) {
+  const blocks = [];
   for (const pre of root.querySelectorAll("pre")) {
     const text = pre.textContent || "";
     if (!TAG_RE.test(text)) continue;
@@ -453,14 +469,13 @@ function extractTagFenced(root) {
     if (!sentinel && fenceLanguage(pre) !== "watcher") continue;
 
     const body = lines.slice(sentinel ? first + 1 : 0).join("\n");
-    const block = extractTagBlock(body);
-    if (block) return block;
+    blocks.push(...extractTagBlocks(body));
   }
-  return null;
+  return blocks;
 }
 
 /**
- * Rebuild a tag from a real DOM element, if the page parsed one.
+ * Rebuild every tag from real DOM elements, if the page parsed them.
  *
  * When a renderer passes markup through, <edit_file path="..."> becomes an
  * actual element: the attribute survives on the node and its body survives as
@@ -468,10 +483,11 @@ function extractTagFenced(root) {
  * flattened text has already had "=======" treated as a heading underline and
  * ">>>>>>>" as a blockquote by then.
  *
- * Returns null when the tag was not parsed as an element (some sanitizers strip
+ * Returns [] when no tag was parsed as an element (some sanitizers strip
  * unknown tags, in which case the text path still applies).
  */
 function extractTagElement(root) {
+  const blocks = [];
   for (const el of root.querySelectorAll("*")) {
     const name = el.tagName.toLowerCase();
     if (!TAG_NAMES.has(name)) continue;
@@ -485,10 +501,13 @@ function extractTagElement(root) {
     const body = el.textContent || "";
     const open = `<${name}${attrs ? " " + attrs : ""}>`;
 
-    if (!body.trim()) return attrs ? `<${name} ${attrs}/>` : `<${name}/>`;
-    return `${open}${body}</${name}>`;
+    if (!body.trim()) {
+      blocks.push(attrs ? `<${name} ${attrs}/>` : `<${name}/>`);
+    } else {
+      blocks.push(`${open}${body}</${name}>`);
+    }
   }
-  return null;
+  return blocks;
 }
 
 /* ---------------------------------------------------------------- in-page ask */
@@ -562,13 +581,24 @@ function ask(command) {
 /* ------------------------------------------------------------------ execution */
 
 async function handleTag(tagText, el) {
-  const cmd = tagText.trim();
-  el.setAttribute(HANDLED_ATTR, "1");
-  if (!cmd) return;
+  // Single-tag entry point, kept for compat. Multi-tag goes via handleTags.
+  return handleTags(Array.isArray(tagText) ? tagText : [tagText], el);
+}
 
+async function handleTags(tagTexts, el) {
+  const tags = (tagTexts || []).map((t) => String(t).trim()).filter(Boolean);
+  el.setAttribute(HANDLED_ATTR, "1");
+  if (!tags.length) return;
+  // One payload for all tags, in order. The server runs them sequentially
+  // and stops on the first error, returning all results together — so
+  // dry/ask only need to happen once, for the whole message, not per tag.
+  const cmd = tags.join("\n");
 
   if (settings.mode === "dry") {
-    toast(`Dry run — would run:\n${cmd.slice(0, 160)}`, "info");
+    toast(
+      `Dry run — would run ${tags.length} tag(s):\n${cmd.slice(0, 400)}`,
+      "info",
+    );
     return;
   }
 
@@ -580,7 +610,12 @@ async function handleTag(tagText, el) {
     }
   }
 
-  const pill = toast(`Running: ${cmd.split("\n")[0].slice(0, 70)}`, "run", {
+  const pill = toast(
+    tags.length > 1
+      ? `Running ${tags.length} tags: ${tags[0].split("\n")[0].slice(0, 70)}`
+      : `Running: ${cmd.split("\n")[0].slice(0, 70)}`,
+    "run",
+    {
     sticky: true,
     action: "Cancel",
     onAction: () => {
@@ -601,7 +636,7 @@ async function handleTag(tagText, el) {
   pill?.dismiss();
   if (cancelled) return;
 
-  const reply = formatReply(cmd, res);
+  const reply = formatReply(tags, res);
 
   const box = composer();
   if (!box) {
@@ -637,11 +672,18 @@ async function tick() {
   // muse.ai mangles bare tags before they reach the DOM, so anything read from
   // flattened text is a lossy fallback, never a preference.
   const { text: rendered, codeRanges } = renderText(el);
-  const block =
-    extractTagFenced(el) ||
-    extractTagElement(el) ||
-    extractTagBlock(rendered, codeRanges);
-  if (!block) return;
+  // Each extractor now returns ALL tags it finds, in order. Priority is
+  // unchanged: fenced first (byte-exact), then parsed elements, then
+  // flattened text. Only the first non-empty source is used, so the same
+  // tags are never run twice from two different readings.
+  const fenced = extractTagFenced(el);
+  const blocks = fenced.length
+    ? fenced
+    : (() => {
+        const els = extractTagElement(el);
+        return els.length ? els : extractTagBlocks(rendered, codeRanges);
+      })();
+  if (!blocks.length) return;
 
   // Focus-gating: leave it unhandled so it runs when the tab is next focused.
   if (settings.requireFocus && !document.hasFocus()) return;
@@ -649,7 +691,7 @@ async function tick() {
   busy = true;
   cancelled = false;
   try {
-    await handleTag(block, el);
+    await handleTags(blocks, el);
   } catch (err) {
     console.error("[watcher]", err);
     toast(`Watcher error: ${err?.message || err}`, "error");

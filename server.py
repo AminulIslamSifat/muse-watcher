@@ -19,6 +19,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import re
 import secrets
 import sys
 import subprocess
@@ -62,6 +63,23 @@ def load_token() -> str:
 
 
 TOKEN = load_token()
+
+
+def _is_failed_output(out: str) -> bool:
+    """True when one tag's output means 'stop, don't run the next tag'.
+
+    Covers the shapes run_tag() can return: a plain `error:` / `internal
+    error:` string, and a <command_result> with a non-zero (or missing)
+    exit_code / a timeout. A command that prints the word 'error' in its
+    stdout is NOT a failure — only the structured exit_code counts there.
+    """
+    text = (out or "").strip()
+    if text.startswith("error:") or text.startswith("internal error:"):
+        return True
+    m = re.search(r"exit_code:\s*(\d+|None)", text)
+    if m:
+        return m.group(1) != "0"
+    return "(timed out)" in text
 
 
 def truncate(text: str) -> tuple[str, bool]:
@@ -270,19 +288,33 @@ class Handler(BaseHTTPRequestHandler):
 
         started = time.monotonic()
         chunks: list[str] = []
-        for _s, _e, tag in tags:
+        ran = 0
+        stopped_on_error = False
+        for i, (_s, _e, tag) in enumerate(tags):
             printable = tag.strip().split("\n")[0][:100]
             print(f"  tag> {printable}", flush=True)
             out = tagparse.run_tag(tag, defaults)
             chunks.append(f"<result>{out}</result>")
+            ran += 1
+            if _is_failed_output(out):
+                stopped_on_error = True
+                skipped = len(tags) - i - 1
+                if skipped:
+                    chunks.append(
+                        f"<result>stopped: {skipped} tag(s) skipped after "
+                        f"error in tag {i + 1} of {len(tags)}</result>"
+                    )
+                break
 
         elapsed = round((time.monotonic() - started) * 1000)
-        print(f"  tag< {len(tags)} tag(s) in {elapsed}ms", flush=True)
+        print(f"  tag< {ran} tag(s) in {elapsed}ms", flush=True)
         self._json(
             200,
             {
-                "ok": not any(c.startswith("<result>error") for c in chunks),
-                "count": len(tags),
+                "ok": not stopped_on_error,
+                "count": ran,
+                "total": len(tags),
+                "stopped_on_error": stopped_on_error,
                 "duration_ms": elapsed,
                 "output": "\n".join(chunks),
             },
