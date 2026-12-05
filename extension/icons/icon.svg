@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <!-- Watcher: a wave. Full-bleed square so the browser's own corner masking
+       applies cleanly; strokes kept fat enough to survive 16px. -->
+  <rect width="64" height="64" fill="#15151f"/>
+
+  <g fill="none" stroke="#5cc8ff" stroke-width="7" stroke-linecap="round">
+    <!-- Center crest -->
+    <path d="M8 32 Q17 14 26 32 Q35 50 44 32 Q50 21 56 32"/>
+  </g>
+</svg>

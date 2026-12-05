@@ -1,0 +1,7 @@
+.watcher_token
+.watcher.log
+.watcher.pid
+uploader.session
+__pycache__/
+.editor_tools_backups/
+*.pyc

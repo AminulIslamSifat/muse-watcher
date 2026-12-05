@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# watcherctl — start/stop/status for the Watcher execution server only.
+#
+# Safe by construction: it never matches on process names. It goes by the
+# pidfile and the listening port, so an unrelated `server.py` (e.g. Sable)
+# can never be caught by accident.
+
+set -euo pipefail
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PIDFILE="$DIR/.watcher.pid"
+PORT="${WATCHER_PORT:-8765}"
+PYTHON="${PYTHON:-/usr/bin/python3}"
+UNIT="watcher.service"
+
+# When the systemd user unit is installed it owns the process. Starting a
+# second copy here would race it for the port and leave systemd thinking the
+# service is down, so every command is delegated instead.
+use_systemd() {
+  [[ "${WATCHER_NO_SYSTEMD:-0}" == "1" ]] && return 1
+  command -v systemctl >/dev/null 2>&1 || return 1
+  systemctl --user cat "$UNIT" >/dev/null 2>&1
+}
+
+pid_from_port() {
+  ss -ltnpH "sport = :$PORT" 2>/dev/null |
+    grep -oP 'pid=\K[0-9]+' | head -1 || true
+}
+
+running_pid() {
+  local pid
+  # 1) pidfile, but only if it still points at our server in this directory
+  if [[ -f "$PIDFILE" ]]; then
+    pid="$(cat "$PIDFILE" 2>/dev/null || true)"
+    if [[ -n "${pid:-}" ]] && kill -0 "$pid" 2>/dev/null; then
+      if [[ "$(readlink "/proc/$pid/cwd" 2>/dev/null)" == "$DIR" ]]; then
+        echo "$pid"
+        return
+      fi
+      echo "warn: pidfile $pid is not our server (cwd=$DIR) — ignoring" >&2
+    fi
+  fi
+  # 2) whoever owns the port, verified to live in this directory
+  pid="$(pid_from_port)"
+  if [[ -n "$pid" ]] && [[ "$(readlink "/proc/$pid/cwd" 2>/dev/null)" == "$DIR" ]]; then
+    echo "$pid"
+  fi
+}
+
+cmd_status() {
+  local pid
+  pid="$(running_pid)"
+  if use_systemd; then
+    local state
+    state="$(systemctl --user is-active "$UNIT" 2>/dev/null || true)"
+    if [[ -n "$pid" ]]; then
+      echo "running  pid=$pid  port=$PORT  dir=$DIR  (systemd: $state)"
+    else
+      echo "stopped  port=$PORT  (systemd: $state)"
+      return 1
+    fi
+    return 0
+  fi
+  if [[ -n "$pid" ]]; then
+    echo "running  pid=$pid  port=$PORT  dir=$DIR"
+  else
+    echo "stopped  port=$PORT"
+    return 1
+  fi
+}
+
+cmd_start() {
+  if use_systemd; then
+    local pid
+    systemctl --user start "$UNIT" || return 1
+    for _ in $(seq 1 50); do
+      sleep 0.1
+      pid="$(running_pid)"
+      if [[ -n "$pid" ]]; then
+        echo "started  pid=$pid  port=$PORT  (systemd)"
+        return 0
+      fi
+    done
+    echo "systemd start did not come up — see: journalctl --user -u $UNIT -n 30" >&2
+    return 1
+  fi
+  local pid
+  pid="$(running_pid)"
+  if [[ -n "$pid" ]]; then
+    echo "already running pid=$pid"
+    return 0
+  fi
+  cd "$DIR"
+  # Local test page origin; harmless (loopback only) and keeps the E2E runnable.
+  WATCHER_ALLOWED_ORIGINS="${WATCHER_ALLOWED_ORIGINS:-http://127.0.0.1:8766}" \
+    setsid "$PYTHON" server.py >>"$DIR/.watcher.log" 2>&1 </dev/null &
+  for _ in $(seq 1 40); do
+    sleep 0.1
+    if pid="$(running_pid)" && [[ -n "$pid" ]]; then
+      echo "started  pid=$pid  port=$PORT"
+      return 0
+    fi
+  done
+  echo "failed to start — last log lines:" >&2
+  tail -20 "$DIR/.watcher.log" >&2
+  return 1
+}
+
+cmd_stop() {
+  if use_systemd; then
+    local pid
+    pid="$(running_pid)"
+    systemctl --user stop "$UNIT" || return 1
+    rm -f "$PIDFILE"
+    echo "stopped  ${pid:+pid=$pid }(systemd)"
+    return 0
+  fi
+  local pid
+  pid="$(running_pid)"
+  if [[ -z "$pid" ]]; then
+    echo "not running"
+    return 0
+  fi
+  kill "$pid" 2>/dev/null || true
+  for _ in $(seq 1 50); do
+    kill -0 "$pid" 2>/dev/null || { echo "stopped  pid=$pid"; rm -f "$PIDFILE"; return 0; }
+    sleep 0.1
+  done
+  echo "did not exit, sending TERM again to $pid" >&2
+  kill -TERM "$pid" 2>/dev/null || true
+  sleep 1
+  kill -0 "$pid" 2>/dev/null && { echo "still alive: $pid" >&2; return 1; }
+  echo "stopped  pid=$pid"
+  rm -f "$PIDFILE"
+}
+
+cmd_logs() {
+  if use_systemd; then
+    journalctl --user -u "$UNIT" -n "${2:-40}" --no-pager
+    return
+  fi
+  tail -n "${2:-40}" "$DIR/.watcher.log"
+}
+
+case "${1:-status}" in
+  start)  cmd_start ;;
+  stop)   cmd_stop ;;
+  restart) cmd_stop; cmd_start ;;
+  status) cmd_status ;;
+  logs)   cmd_logs "$@" ;;
+  *) echo "usage: $0 {start|stop|restart|status|logs [n]}" >&2; exit 2 ;;
+esac
